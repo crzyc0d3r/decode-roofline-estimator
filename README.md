@@ -1,10 +1,20 @@
-# decode-roofline-estimator
+# LLM decoding roofline estimator
 
-A small, dependency-light roofline calculator for LLM inference. It answers one question with arithmetic rather than folklore: **for a given model, precision, batch size, context length and GPU, is token generation limited by memory bandwidth or by compute, and what is the best-case token rate?**
+Estimate whether memory bandwidth or compute limits LLM decoding for a given model,
+precision, batch size, context length and GPU.
 
-The whole model fits in a sentence. A GPU can perform calculations faster than it can load the data those calculations need. Every decode step streams the entire set of weights out of HBM and does about two operations (a multiply and an add) with each one per sequence in the batch. At 16-bit precision that is 2 FLOPs per 2 bytes, i.e. **1 operation per byte**, while an H100 needs roughly **295 operations per byte** before its compute units become the bottleneck (989 TFLOPS / 3.35 TB/s). So a single sequence uses well under 1% of the chip's arithmetic, and its token rate is simply `bandwidth / weight_bytes`: a 70B model at 16 bits (140 GB) cannot beat about **42 ms per token, or 24 tokens/s**, on one H100 no matter how the kernels are written. Halve the bytes per weight and that floor halves too.
+For example, a dense 70B model with 16-bit weights streams 140 GB per decode
+step in the weights-only model. At the H100 preset's 3.35 TB/s peak, that takes
+at least **41.8 ms per token** at batch size one, or at most **23.9 tokens/s**.
+The preset models throughput and assumes the weights are accessible. It does
+not check whether they fit on a single GPU.
 
-Every optimisation people reach for moves the same ratio:
+A multiply and an add per 16-bit weight give one operation per byte. The
+preset's compute-to-bandwidth ratio is about 295 operations per byte
+(989 TFLOPS divided by 3.35 TB/s). Sharing weight reads across a batch raises
+the work per byte and can shift the bottleneck toward compute.
+
+The following experiments vary the amount of work, the data moved or the hardware limits.
 
 | Technique | What it changes | Shown by |
 | --- | --- | --- |
@@ -14,7 +24,9 @@ Every optimisation people reach for moves the same ratio:
 | Faster HBM (H100 → H200) | lower break-even ratio and a higher token-rate ceiling | `hardware`, `--gpu h200` |
 | Long context | more KV-cache bytes per step, pulling the step back toward memory-bound | `sweep-context`, `sweep-batch --context` |
 
-The numbers are **floors derived from spec sheets, not measurements**. Real kernels add launch overhead and imperfect overlap and reach less than peak on both axes, so treat the output as "you cannot do better than this" and as a way to see which lever is worth pulling.
+The roofline is an optimistic bound. Kernel launches and imperfect overlap can
+increase latency and reduce throughput. The `bench` command separately times
+NumPy operations on your CPU.
 
 ## Install and run
 
@@ -22,7 +34,7 @@ Requires Python 3.10 or newer.
 
 ```bash
 python -m venv .venv && source .venv/bin/activate   # optional
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 python -m pytest -q                                  # arithmetic, validation and CLI regressions
 
 python -m roofline hardware                          # GPU presets and their break-even ops/byte
@@ -71,28 +83,7 @@ The `bench` command runs a related experiment on your CPU with NumPy: an `n×n` 
 
 ## How the estimate is built
 
-```mermaid
-flowchart LR
-    subgraph inputs
-        G[GPU preset<br/>peak FLOP/s, HBM bandwidth, capacity] 
-        M[Model preset<br/>params, layers, heads, KV heads, bits]
-        W[Workload<br/>phase, batch, context / prompt tokens]
-    end
-    G --> BE[break-even ratio<br/>peak / bandwidth]
-    M --> B[bytes moved<br/>weights + KV cache]
-    M --> F[FLOPs<br/>2 per weight per token + attention]
-    W --> B
-    W --> F
-    B --> TM[t_memory = bytes / bandwidth]
-    F --> TC[t_compute = FLOPs / peak]
-    TM --> MAX[floor = max t_memory, t_compute]
-    TC --> MAX
-    BE --> R[regime: intensity vs break-even]
-    F --> R
-    B --> R
-    MAX --> OUT[tok/s per sequence and aggregate<br/>utilisation, fits-in-HBM]
-    R --> OUT
-```
+![LLM decoding roofline estimator · Architecture and data flow](docs/architecture.svg)
 
 Decode bytes are `weight_bytes + batch × context × kv_bytes_per_token`; decode FLOPs are `2 × params × batch` plus the attention reads over the cache (`4 × head_dim` per query head per cached token). Prefill reuses weights across prompt tokens, so sufficiently long prompts can reach the compute-bound side. Its optimistic bytes omit activation traffic and tile re-reads. The attention comparison counts four HBM passes over the materialised `n×n` score/probability tables versus an ideal single pass over Q/K/V/O. Real tiled attention must re-read tiles when SRAM is finite. The tiled column and byte ratio are lower-bound illustrations, not measured FlashAttention traffic or speedups.
 
