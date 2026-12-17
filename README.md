@@ -79,13 +79,27 @@ Tiled column is an ideal one-pass Q/K/V/O lower bound; finite-SRAM re-reads are 
    8192     34.90 GB    536.87 MB    65.0     10.42 ms     160.3 µs        63.0      4096.0
 ```
 
-The `bench` command runs a related experiment on your CPU with NumPy: an `n×n` float32 matrix multiplied by `n×b` activations for growing `b`. Reported weight GB/s assumes one pass over the weights. Real CPU caching, BLAS threading and the matrix size affect the measurements; GFLOP/s need not increase monotonically.
+The `bench` command runs a related experiment on your CPU with NumPy: an $`n\times n`$ float32 matrix multiplied by $`n\times b`$ activations for growing $`b`$. Reported weight GB/s assumes one pass over the weights. Real CPU caching, BLAS threading and the matrix size affect the measurements; GFLOP/s need not increase monotonically.
 
 ## How the estimate is built
 
 ![LLM decoding roofline estimator · Architecture and data flow](docs/architecture.svg)
 
-Decode bytes are `weight_bytes + batch × context × kv_bytes_per_token`; decode FLOPs are `2 × params × batch` plus the attention reads over the cache (`4 × head_dim` per query head per cached token). Prefill reuses weights across prompt tokens, so sufficiently long prompts can reach the compute-bound side. Its optimistic bytes omit activation traffic and tile re-reads. The attention comparison counts four HBM passes over the materialised `n×n` score/probability tables versus an ideal single pass over Q/K/V/O. Real tiled attention must re-read tiles when SRAM is finite. The tiled column and byte ratio are lower-bound illustrations, not measured FlashAttention traffic or speedups.
+For batch size $`B`$ and context length $`C`$, each step reads the weights
+($`W`$ bytes) and $`K`$ bytes of KV cache per token per sequence.
+
+```math
+\mathrm{bytes}=W+BCK
+```
+
+A model with $`P`$ parameters, $`L`$ layers, $`H`$ query heads per layer and head
+dimension $`d`$ uses the following number of operations per decode step.
+
+```math
+\mathrm{FLOPs}=2PB+4BCLHd
+```
+
+Prefill reuses weights across prompt tokens, so sufficiently long prompts can reach the compute-bound side. Its optimistic bytes omit activation traffic and tile re-reads. The attention comparison counts four HBM passes over the materialised $`n\times n`$ score/probability tables versus an ideal single pass over Q/K/V/O. Real tiled attention must re-read tiles when SRAM is finite. The tiled column and byte ratio are lower-bound illustrations, not measured FlashAttention traffic or speedups.
 
 Each extra sequence brings its own KV-cache bytes. At sufficiently long contexts, those reads can keep decode memory-bound throughout the batch sweep. Attention itself does about 8 operations per cached byte for an 8:1 grouped-query model at 16 bits. Short contexts can still cross the compute threshold: the 70B preset at context 1 on H100 crosses at batch 296, while context 4096 does not cross within the default search limit of 65536. The reported limit is a bounded search, not a proof about every possible batch size.
 
